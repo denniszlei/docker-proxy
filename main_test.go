@@ -208,6 +208,8 @@ func TestResolveAndValidateRedirect(t *testing.T) {
 		"https://127.0.0.1:8080/secret",
 		"https://[::ffff:127.0.0.1]/secret",
 		"https://100.64.0.5/internal",
+		"https://localhost/admin",
+		"https://metadata.google.internal/computeMetadata/v1/",
 		"https://user:pass@cdn.example.com/blob",
 		"file:///etc/passwd",
 	}
@@ -353,6 +355,94 @@ func TestHandleCDNRedirectBlocksInternalAndLeaksNoDetails(t *testing.T) {
 	if strings.Contains(rr.Body.String(), "169.254.169.254") {
 		t.Fatalf("error response leaked target IP: %q", rr.Body.String())
 	}
+}
+
+func TestParseProxyURLAndSelector(t *testing.T) {
+	origProxyURL := upstreamProxyURL
+	defer func() { upstreamProxyURL = origProxyURL }()
+
+	for _, raw := range []string{
+		"http://192.168.1.2:7890",
+		"https://proxy.example.com",
+		"socks5://127.0.0.1:1080",
+		"socks5h://user:pass@10.0.0.5:1080",
+		"192.168.1.2:7890",
+	} {
+		if _, err := parseProxyURL(raw); err != nil {
+			t.Errorf("expected %q to be valid proxy URL, got %v", raw, err)
+		}
+	}
+	if _, err := parseProxyURL("ftp://127.0.0.1:21"); err == nil {
+		t.Error("expected ftp proxy scheme to be rejected")
+	}
+
+	// Test ALL_PROXY fallback + NO_PROXY
+	upstreamProxyURL = nil
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("ALL_PROXY", "socks5://192.168.1.2:1080")
+	t.Setenv("NO_PROXY", "127.0.0.1,.internal.example")
+
+	req, _ := http.NewRequest(http.MethodGet, "https://registry-1.docker.io/v2/", nil)
+	got, err := proxySelector(req)
+	if err != nil || got == nil || got.String() != "socks5://192.168.1.2:1080" {
+		t.Fatalf("expected ALL_PROXY fallback, got (%v, %v)", got, err)
+	}
+	if !isConfiguredProxyAddr("192.168.1.2:1080") {
+		t.Fatal("expected 192.168.1.2:1080 to be allowed as configured proxy addr")
+	}
+	if isConfiguredProxyAddr("192.168.1.99:1080") {
+		t.Fatal("expected unconfigured LAN addr to be rejected")
+	}
+
+	// Test NO_PROXY exclusion
+	noProxyReq, _ := http.NewRequest(http.MethodGet, "https://foo.internal.example/v2/", nil)
+	if got, err := proxySelector(noProxyReq); err != nil || got != nil {
+		t.Fatalf("expected NO_PROXY to skip proxy, got (%v, %v)", got, err)
+	}
+
+	// Test -proxy flag override
+	u, _ := parseProxyURL("http://127.0.0.1:7890")
+	upstreamProxyURL = u
+	got, err = proxySelector(req)
+	if err != nil || got == nil || got.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("expected -proxy override, got (%v, %v)", got, err)
+	}
+}
+
+func TestSafeTransportAllowsDialingLocalProxyOnly(t *testing.T) {
+	origProxyURL := upstreamProxyURL
+	defer func() { upstreamProxyURL = origProxyURL }()
+
+	var proxiedTarget string
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			proxiedTarget = r.Host
+			http.Error(w, "connect intercepted", http.StatusTeapot)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	u, err := parseProxyURL(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("parseProxyURL failed: %v", err)
+	}
+	upstreamProxyURL = u
+
+	client := &http.Client{Transport: newSafeTransport(5 * time.Second)}
+	resp, err := client.Get("https://registry-1.docker.io/v2/")
+	if err != nil {
+		// CONNECT returned 418, which http.Transport treats as proxy error; verify proxy WAS dialed!
+		if proxiedTarget == "" {
+			t.Fatalf("expected local proxy to be dialed, got error: %v", err)
+		}
+		return
+	}
+	resp.Body.Close()
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

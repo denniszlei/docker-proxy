@@ -14,7 +14,7 @@
 - 浏览器访问时展示 Docker Hub 镜像搜索页面
 - 爬虫 UA 屏蔽 + nginx 伪装页
 - `/health` 健康检查端点，诊断到上游的连通性
-- 支持 TLS（HTTPS）
+- 支持 TLS（HTTPS）与出站代理（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 或 `-proxy`）
 - 支持后台守护进程模式运行
 - 单文件编译，无外部依赖，静态链接
 
@@ -56,18 +56,31 @@ kill $(cat docker-proxy.pid)
 | `-tls-key` | 空 | TLS 私钥文件路径 |
 | `-d` | `false` | 后台守护进程模式 |
 | `-log` | `docker-proxy.log` | 日志文件路径（守护进程模式下生效） |
+| `-proxy` | 空 | 出站代理地址（如 `http://192.168.1.2:7890` 或 `socks5://192.168.1.2:1080`，未设置时读取环境变量） |
 
 ### 使用 Docker 部署（支持 amd64 / arm64）
 
 推送到 `main` 分支或 `v*` tag 后，GitHub Actions 会自动构建多架构镜像并推送至 `ghcr.io/denniszlei/docker-proxy`：
 
 ```bash
+# 海外服务器直接部署（前置反代同网络时无需 -p）
 docker run -d \
   --name docker-proxy \
   --restart unless-stopped \
   -p 127.0.0.1:5000:5000 \
   ghcr.io/denniszlei/docker-proxy:latest
+
+# 国内内网部署 + 走本地/局域网代理（支持 http/https/socks5/socks5h）
+docker run -d \
+  --name docker-proxy \
+  --restart unless-stopped \
+  -p 5000:5000 \
+  -e HTTP_PROXY=http://192.168.1.2:7890 \
+  -e HTTPS_PROXY=http://192.168.1.2:7890 \
+  ghcr.io/denniszlei/docker-proxy:latest
 ```
+
+也可以通过 `ALL_PROXY` 环境变量或 `-proxy` 参数指定（例如 `socks5://192.168.1.2:1080`）。
 
 也可以本地自行构建：
 
@@ -76,7 +89,7 @@ docker build -t docker-proxy:local .
 docker run -d --name docker-proxy -p 127.0.0.1:5000:5000 docker-proxy:local
 ```
 
-> 若前面放置 Nginx / Caddy 等反向代理并绑定内网（如 Tailscale / ZeroTier IP），建议仅映射 `127.0.0.1:5000:5000` 或内网网卡 IP，避免绕过反代直接暴露端口。
+> 若反代与 `docker-proxy` 部署在同一 Docker 网络内，无需在 `docker-proxy` 上暴露 `-p` 端口，反代直接转发至 `docker-proxy:5000` 并透传原始 `Host` 头即可。
 
 ### 使用 systemd 管理（推荐）
 

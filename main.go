@@ -25,11 +25,13 @@ import (
 // --- config ---
 
 var (
-	listenAddr string
-	tlsCert    string
-	tlsKey     string
-	daemonize  bool
-	logFile    string
+	listenAddr        string
+	tlsCert           string
+	tlsKey            string
+	daemonize         bool
+	logFile           string
+	upstreamProxyFlag string
+	upstreamProxyURL  *url.URL
 )
 
 const (
@@ -141,14 +143,144 @@ func safeDialControl(network, address string, c syscall.RawConn) error {
 	return nil
 }
 
+func parseProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL %q: %w", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("missing proxy host in %q", raw)
+	}
+	return u, nil
+}
+
+func matchesNoProxy(host string) bool {
+	noProxy := os.Getenv("NO_PROXY")
+	if noProxy == "" {
+		noProxy = os.Getenv("no_proxy")
+	}
+	if noProxy == "" {
+		return false
+	}
+	h := strings.ToLower(host)
+	addr, addrErr := netip.ParseAddr(h)
+	for _, entry := range strings.Split(noProxy, ",") {
+		p := strings.TrimSpace(strings.ToLower(entry))
+		if p == "" {
+			continue
+		}
+		if p == "*" {
+			return true
+		}
+		if prefix, err := netip.ParsePrefix(p); err == nil && addrErr == nil && prefix.Contains(addr.Unmap()) {
+			return true
+		}
+		if pIP, err := netip.ParseAddr(p); err == nil && addrErr == nil && pIP.Unmap() == addr.Unmap() {
+			return true
+		}
+		pNoPort := stripPortAndLower(p)
+		if h == pNoPort {
+			return true
+		}
+		if strings.HasPrefix(pNoPort, ".") && strings.HasSuffix(h, pNoPort) {
+			return true
+		}
+		if !strings.HasPrefix(pNoPort, ".") && strings.HasSuffix(h, "."+pNoPort) {
+			return true
+		}
+	}
+	return false
+}
+
+func proxySelector(req *http.Request) (*url.URL, error) {
+	if upstreamProxyURL != nil {
+		if matchesNoProxy(req.URL.Hostname()) {
+			return nil, nil
+		}
+		return upstreamProxyURL, nil
+	}
+	u, err := http.ProxyFromEnvironment(req)
+	if err != nil || u != nil {
+		return u, err
+	}
+	allProxy := os.Getenv("ALL_PROXY")
+	if allProxy == "" {
+		allProxy = os.Getenv("all_proxy")
+	}
+	if allProxy == "" || matchesNoProxy(req.URL.Hostname()) {
+		return nil, nil
+	}
+	return parseProxyURL(allProxy)
+}
+
+func canonicalProxyAddr(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
+func isConfiguredProxyAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	norm := net.JoinHostPort(strings.ToLower(host), port)
+
+	if upstreamProxyURL != nil && canonicalProxyAddr(upstreamProxyURL) == norm {
+		return true
+	}
+	for _, envKey := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		if val := os.Getenv(envKey); val != "" {
+			if u, err := parseProxyURL(val); err == nil && canonicalProxyAddr(u) == norm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func newSafeTransport(responseHeaderTimeout time.Duration) *http.Transport {
-	dialer := &net.Dialer{
+	safeDialer := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control:   safeDialControl,
 	}
+	proxyDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	return &http.Transport{
-		DialContext:           dialer.DialContext,
+		Proxy: proxySelector,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if isConfiguredProxyAddr(addr) {
+				return proxyDialer.DialContext(ctx, network, addr)
+			}
+			return safeDialer.DialContext(ctx, network, addr)
+		},
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   50,
@@ -193,6 +325,11 @@ func validateExternalHTTPSURL(u *url.URL) error {
 	host := u.Hostname()
 	if host == "" {
 		return errors.New("missing URL host")
+	}
+	hostLower := strings.ToLower(host)
+	if hostLower == "localhost" || strings.HasSuffix(hostLower, ".localhost") ||
+		strings.HasSuffix(hostLower, ".local") || strings.HasSuffix(hostLower, ".internal") {
+		return errBlockedAddress
 	}
 	if addr, err := netip.ParseAddr(host); err == nil && isBlockedIP(addr) {
 		return errBlockedAddress
@@ -307,7 +444,28 @@ func main() {
 	flag.StringVar(&tlsKey, "tls-key", "", "TLS 私钥路径")
 	flag.BoolVar(&daemonize, "d", false, "后台守护进程模式")
 	flag.StringVar(&logFile, "log", "docker-proxy.log", "日志文件路径")
+	flag.StringVar(&upstreamProxyFlag, "proxy", "", "出站代理地址 (支持 http/https/socks5)")
 	flag.Parse()
+
+	if upstreamProxyFlag != "" {
+		u, err := parseProxyURL(upstreamProxyFlag)
+		if err != nil {
+			log.Fatalf("代理地址配置无效: %v", err)
+		}
+		upstreamProxyURL = u
+		log.Printf("已启用出站代理 (-proxy): %s", u.Redacted())
+	} else {
+		for _, envKey := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+			if val := os.Getenv(envKey); val != "" {
+				if u, err := parseProxyURL(val); err == nil {
+					log.Printf("已检测到出站代理环境变量 (%s): %s", envKey, u.Redacted())
+				} else {
+					log.Printf("警告: 出站代理环境变量 %s 格式无效: %v", envKey, err)
+				}
+				break
+			}
+		}
+	}
 
 	if daemonize {
 		runDaemon()
