@@ -6,7 +6,8 @@
 
 - 透明代理 Docker Hub（registry-1.docker.io）的所有 Registry V2 API 请求
 - 内部自动处理 auth.docker.io 鉴权，Docker 客户端无需配置认证
-- Token 缓存，避免重复请求 auth.docker.io
+- Token 缓存（带过期清理与容量上限），避免重复请求 auth.docker.io
+- 上游白名单校验（`ns` / `hubhost`）与连接层防内网 SSRF 拦截
 - 官方镜像自动补全 `library/` 前缀
 - Blob 下载 CDN 重定向自动跟随（支持多跳）
 - 支持多上游仓库路由（quay.io、gcr.io、ghcr.io、registry.k8s.io 等）
@@ -55,6 +56,27 @@ kill $(cat docker-proxy.pid)
 | `-tls-key` | 空 | TLS 私钥文件路径 |
 | `-d` | `false` | 后台守护进程模式 |
 | `-log` | `docker-proxy.log` | 日志文件路径（守护进程模式下生效） |
+
+### 使用 Docker 部署（支持 amd64 / arm64）
+
+推送到 `main` 分支或 `v*` tag 后，GitHub Actions 会自动构建多架构镜像并推送至 `ghcr.io/denniszlei/docker-proxy`：
+
+```bash
+docker run -d \
+  --name docker-proxy \
+  --restart unless-stopped \
+  -p 127.0.0.1:5000:5000 \
+  ghcr.io/denniszlei/docker-proxy:latest
+```
+
+也可以本地自行构建：
+
+```bash
+docker build -t docker-proxy:local .
+docker run -d --name docker-proxy -p 127.0.0.1:5000:5000 docker-proxy:local
+```
+
+> 若前面放置 Nginx / Caddy 等反向代理并绑定内网（如 Tailscale / ZeroTier IP），建议仅映射 `127.0.0.1:5000:5000` 或内网网卡 IP，避免绕过反代直接暴露端口。
 
 ### 使用 systemd 管理（推荐）
 

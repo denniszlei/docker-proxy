@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -28,8 +33,11 @@ var (
 )
 
 const (
-	dockerHub = "registry-1.docker.io"
-	authURL   = "https://auth.docker.io"
+	dockerHub            = "registry-1.docker.io"
+	authURL              = "https://auth.docker.io"
+	maxTokenCacheSize    = 1024
+	tokenCleanupInterval = time.Minute
+	maxRedirectHops      = 10
 )
 
 var routes = map[string]string{
@@ -42,7 +50,57 @@ var routes = map[string]string{
 	"nvcr":       "nvcr.io",
 }
 
+var allowedUpstreams = buildAllowedUpstreams()
+
+func buildAllowedUpstreams() map[string]string {
+	m := map[string]string{
+		"docker.io":            dockerHub,
+		"registry-1.docker.io": dockerHub,
+	}
+	for _, v := range routes {
+		m[v] = v
+	}
+	return m
+}
+
 var blockedUAs = []string{"netcraft"}
+
+var errBlockedAddress = errors.New("blocked non-public address")
+
+var blockedCIDRs = mustParseCIDRs(
+	"0.0.0.0/8",       // "This" network
+	"10.0.0.0/8",      // RFC 1918 private
+	"100.64.0.0/10",   // RFC 6598 CGNAT (Tailscale, etc.)
+	"127.0.0.0/8",     // IPv4 loopback
+	"169.254.0.0/16",  // Link-local / Cloud metadata
+	"172.16.0.0/12",   // RFC 1918 private
+	"192.0.0.0/24",    // IETF protocol assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"192.168.0.0/16",  // RFC 1918 private
+	"198.18.0.0/15",   // Benchmarking
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // Multicast
+	"240.0.0.0/4",     // Reserved / Broadcast
+	"::/128",          // IPv6 unspecified
+	"::1/128",         // IPv6 loopback
+	"64:ff9b::/96",    // NAT64
+	"64:ff9b:1::/48",  // Local-use NAT64
+	"100::/64",        // Discard-Only
+	"2001::/32",       // Teredo
+	"2001:db8::/32",   // Documentation
+	"fc00::/7",        // Unique local (ULA)
+	"fe80::/10",       // Link-local
+	"ff00::/8",        // Multicast
+)
+
+func mustParseCIDRs(cidrs ...string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		out = append(out, netip.MustParsePrefix(c))
+	}
+	return out
+}
 
 // --- regex ---
 
@@ -53,31 +111,110 @@ var (
 	repoExtractList  = regexp.MustCompile(`^/v2/(.+?)/tags/list`)
 )
 
-// --- http clients ---
+// --- SSRF defense & http clients ---
 
-var registryClient = &http.Client{
-	Timeout: 300 * time.Second,
-	Transport: &http.Transport{
-		TLSClientConfig:       &tls.Config{},
+func isBlockedIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.Zone() != "" || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+		return true
+	}
+	for _, prefix := range blockedCIDRs {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func safeDialControl(network, address string, c syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid dial address: %w", err)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("invalid dial IP: %w", err)
+	}
+	if isBlockedIP(addr) {
+		return errBlockedAddress
+	}
+	return nil
+}
+
+func newSafeTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   safeDialControl,
+	}
+	return &http.Transport{
+		DialContext:           dialer.DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   50,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-	},
+		ResponseHeaderTimeout: responseHeaderTimeout,
+	}
+}
+
+var registryClient = &http.Client{
+	Timeout:   300 * time.Second,
+	Transport: newSafeTransport(60 * time.Second),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	},
 }
 
 var downloadClient = &http.Client{
-	Timeout: 600 * time.Second,
-	Transport: &http.Transport{
-		TLSClientConfig:       &tls.Config{},
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   50,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+	Timeout:   600 * time.Second,
+	Transport: newSafeTransport(120 * time.Second),
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirectHops {
+			return errors.New("stopped after too many redirects")
+		}
+		if err := validateExternalHTTPSURL(req.URL); err != nil {
+			return err
+		}
+		stripSensitiveProxyHeaders(req.Header)
+		return nil
 	},
+}
+
+func validateExternalHTTPSURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("empty URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("disallowed URL scheme: %s", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("URL userinfo is not allowed")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("missing URL host")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && isBlockedIP(addr) {
+		return errBlockedAddress
+	}
+	return nil
+}
+
+func resolveAndValidateRedirect(rawLocation string, base *url.URL) (string, error) {
+	u, err := url.Parse(rawLocation)
+	if err != nil {
+		return "", fmt.Errorf("invalid redirect URL: %w", err)
+	}
+	if !u.IsAbs() {
+		if base == nil {
+			return "", errors.New("relative redirect without base URL")
+		}
+		u = base.ResolveReference(u)
+	}
+	if err := validateExternalHTTPSURL(u); err != nil {
+		return "", err
+	}
+	return u.String(), nil
 }
 
 // --- token cache ---
@@ -102,9 +239,64 @@ func getCachedToken(repo string) (string, bool) {
 }
 
 func setCachedToken(repo, token string, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	now := time.Now()
 	tokenCacheMu.Lock()
 	defer tokenCacheMu.Unlock()
-	tokenCache[repo] = tokenEntry{token: token, expires: time.Now().Add(ttl)}
+	if len(tokenCache) >= maxTokenCacheSize {
+		pruneTokenCacheLocked(now)
+	}
+	tokenCache[repo] = tokenEntry{token: token, expires: now.Add(ttl)}
+}
+
+func pruneTokenCacheLocked(now time.Time) {
+	for k, e := range tokenCache {
+		if !now.Before(e.expires) {
+			delete(tokenCache, k)
+		}
+	}
+	for len(tokenCache) >= maxTokenCacheSize {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, e := range tokenCache {
+			if first || e.expires.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expires
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(tokenCache, oldestKey)
+	}
+}
+
+func cleanupExpiredTokens() {
+	now := time.Now()
+	tokenCacheMu.Lock()
+	defer tokenCacheMu.Unlock()
+	for k, e := range tokenCache {
+		if !now.Before(e.expires) {
+			delete(tokenCache, k)
+		}
+	}
+}
+
+func startTokenCacheCleaner(ctx context.Context) {
+	ticker := time.NewTicker(tokenCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanupExpiredTokens()
+		}
+	}
 }
 
 // --- main ---
@@ -125,23 +317,32 @@ func main() {
 		setupLogging()
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go startTokenCacheCleaner(ctx)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleRequest)
 
 	server := &http.Server{
-		Addr:         listenAddr,
-		Handler:      mux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 300 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:              listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      600 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
-		<-ch
+		<-ctx.Done()
 		log.Println("正在关闭...")
-		server.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Printf("优雅关闭超时: %v", err)
+			server.Close()
+		}
 	}()
 
 	if tlsCert != "" && tlsKey != "" {
@@ -184,7 +385,7 @@ func runDaemon() {
 }
 
 func setupLogging() {
-	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
 	if err != nil {
 		log.Fatalf("无法打开日志文件: %v", err)
 	}
@@ -194,24 +395,49 @@ func setupLogging() {
 }
 
 // --- upstream resolution ---
-// Mirrors the Worker's routing logic: ns param > hubhost param > Host header prefix
+// Strict whitelist routing: ns param > hubhost param > Host header prefix.
 
-func resolveUpstream(r *http.Request) (hubHost string, isDockerHub bool) {
+func stripPortAndLower(hostport string) string {
+	host := strings.TrimSpace(strings.ToLower(hostport))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
+func resolveUpstream(r *http.Request) (hubHost string, isDockerHub bool, err error) {
 	if ns := r.URL.Query().Get("ns"); ns != "" {
-		if ns == "docker.io" {
-			return dockerHub, true
+		host := stripPortAndLower(ns)
+		if u, ok := allowedUpstreams[host]; ok {
+			return u, u == dockerHub, nil
 		}
-		return ns, false
+		if u, ok := routes[host]; ok {
+			return u, false, nil
+		}
+		return "", false, fmt.Errorf("disallowed ns upstream: %s", sanitizeLog(ns))
 	}
-	hostname := r.URL.Query().Get("hubhost")
-	if hostname == "" {
-		hostname = r.Host
+
+	if hubhost := r.URL.Query().Get("hubhost"); hubhost != "" {
+		host := stripPortAndLower(hubhost)
+		if u, ok := allowedUpstreams[host]; ok {
+			return u, u == dockerHub, nil
+		}
+		hostTop := strings.Split(host, ".")[0]
+		if u, ok := routes[hostTop]; ok {
+			return u, false, nil
+		}
+		return "", false, fmt.Errorf("disallowed hubhost upstream: %s", sanitizeLog(hubhost))
 	}
-	hostTop := strings.Split(hostname, ".")[0]
+
+	host := stripPortAndLower(r.Host)
+	if u, ok := allowedUpstreams[host]; ok {
+		return u, u == dockerHub, nil
+	}
+	hostTop := strings.Split(host, ".")[0]
 	if u, ok := routes[hostTop]; ok {
-		return u, false
+		return u, false, nil
 	}
-	return dockerHub, true
+	return dockerHub, true, nil
 }
 
 func isBlockedUA(ua string) bool {
@@ -226,7 +452,7 @@ func isBlockedUA(ua string) bool {
 // --- main request router ---
 
 func handleRequest(w http.ResponseWriter, r *http.Request) {
-	log.Printf("[%s] %s %s%s", r.RemoteAddr, r.Method, r.URL.Path, qstr(r))
+	log.Printf("[%s] %s %s%s", sanitizeLog(r.RemoteAddr), sanitizeLog(r.Method), sanitizeLog(r.URL.Path), sanitizeLog(qstr(r)))
 
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -236,11 +462,16 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hubHost, isDockerHub := resolveUpstream(r)
 	ua := strings.ToLower(r.Header.Get("User-Agent"))
-
 	if isBlockedUA(ua) {
 		serveNginxPage(w)
+		return
+	}
+
+	hubHost, isDockerHub, err := resolveUpstream(r)
+	if err != nil {
+		log.Printf("拒绝非法上游请求: %v", err)
+		http.Error(w, "forbidden upstream", http.StatusForbidden)
 		return
 	}
 
@@ -256,10 +487,10 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/v2/" || path == "/v2":
 		handleV2Ping(w)
-	case strings.Contains(path, "/token"):
-		handleToken(w, r)
 	case strings.HasPrefix(path, "/v2/"):
 		handleV2(w, r, hubHost, isDockerHub)
+	case path == "/token":
+		handleToken(w, r)
 	case path == "/health":
 		handleHealth(w)
 	default:
@@ -306,17 +537,20 @@ func proxyBrowser(w http.ResponseWriter, r *http.Request, host string) {
 		target += "?" + r.URL.RawQuery
 	}
 
-	req, err := http.NewRequest(r.Method, target, r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("构造浏览器代理请求失败: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	copyAllHeaders(req.Header, r.Header)
+	stripSensitiveProxyHeaders(req.Header)
 	req.Header.Set("Host", host)
 
 	resp, err := downloadClient.Do(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		log.Printf("浏览器代理上游失败: %v", err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -358,8 +592,9 @@ func handleHealth(w http.ResponseWriter) {
 			Latency: elapsed.Round(time.Millisecond).String(),
 		}
 		if err != nil {
+			log.Printf("健康检查失败 (%s): %v", c.name, err)
 			r.Status = "FAIL"
-			r.Detail = err.Error()
+			r.Detail = "unreachable"
 		} else {
 			resp.Body.Close()
 			r.Status = fmt.Sprintf("HTTP %d", resp.StatusCode)
@@ -383,7 +618,7 @@ func handleHealth(w http.ResponseWriter) {
 }
 
 // --- /v2/ ping ---
-// Returns 200 directly — proxy handles all auth internally.
+// Returns 200 directly — proxy handles Docker Hub auth internally.
 
 func handleV2Ping(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
@@ -401,9 +636,10 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 		target += "?" + r.URL.RawQuery
 	}
 
-	req, err := http.NewRequest(r.Method, target, r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("构造 token 请求失败: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	req.Header.Set("Host", "auth.docker.io")
@@ -412,7 +648,7 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 	resp, err := registryClient.Do(req)
 	if err != nil {
 		log.Printf("token 代理失败: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -441,7 +677,7 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 					path = fixed
 					rawQuery = ""
 				}
-				log.Printf("编码修正: %s -> %s", r.URL.RequestURI(), fixed)
+				log.Printf("编码修正: %s -> %s", sanitizeLog(r.URL.RequestURI()), sanitizeLog(fixed))
 			}
 		}
 	}
@@ -450,21 +686,22 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 	if isDockerHub && v2ShortPathRegex.MatchString(path) && !v2LibraryRegex.MatchString(path) {
 		if parts := strings.SplitN(path, "/v2/", 2); len(parts) == 2 {
 			path = "/v2/library/" + parts[1]
-			log.Printf("补全 library/: %s -> %s", r.URL.Path, path)
+			log.Printf("补全 library/: %s -> %s", sanitizeLog(r.URL.Path), sanitizeLog(path))
 		}
 	}
 
-	needsAuth := strings.Contains(path, "/manifests/") ||
+	needsAuth := isDockerHub && (strings.Contains(path, "/manifests/") ||
 		strings.Contains(path, "/blobs/") ||
-		strings.Contains(path, "/tags/")
+		strings.Contains(path, "/tags/"))
 
+	clientAuth := r.Header.Get("Authorization")
 	var token string
-	if needsAuth {
+	if needsAuth && clientAuth == "" {
 		if repo := extractRepo(path); repo != "" {
 			var err error
 			token, err = getToken(repo)
 			if err != nil {
-				log.Printf("获取 token 失败 (repo=%s): %v", repo, err)
+				log.Printf("获取 token 失败 (repo=%s): %v", sanitizeLog(repo), err)
 			}
 		}
 	}
@@ -474,19 +711,20 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 		target += "?" + rawQuery
 	}
 
-	req, err := http.NewRequest(r.Method, target, r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("构造上游请求失败: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	copySelectHeaders(req.Header, r.Header)
 	req.Header.Set("Host", hubHost)
 
-	if token != "" {
+	if clientAuth != "" {
+		req.Header.Set("Authorization", clientAuth)
+	} else if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
-	} else if auth := r.Header.Get("Authorization"); auth != "" {
-		req.Header.Set("Authorization", auth)
 	}
 	if v := r.Header.Get("X-Amz-Content-Sha256"); v != "" {
 		req.Header.Set("X-Amz-Content-Sha256", v)
@@ -495,50 +733,65 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 	resp, err := registryClient.Do(req)
 	if err != nil {
 		log.Printf("上游请求失败: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	if loc := resp.Header.Get("Location"); loc != "" && isRedirectCode(resp.StatusCode) {
-		log.Printf("跟随重定向: %s", loc)
-		handleCDNRedirect(w, r, loc)
+		safeLoc, err := resolveAndValidateRedirect(loc, req.URL)
+		if err != nil {
+			log.Printf("拦截非法重定向 (%s): %v", sanitizeLog(loc), err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		log.Printf("跟随重定向: %s", sanitizeLog(safeLoc))
+		handleCDNRedirect(w, r, safeLoc)
 		return
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		log.Printf("上游 401 (path=%s)", path)
+		log.Printf("上游 401 (path=%s)", sanitizeLog(path))
 	}
 
 	flushResponse(w, resp)
 }
 
 // --- CDN redirect (blob download) ---
-// Mirrors Worker's httpHandler + proxy: copy all headers, delete Authorization, follow redirects.
+// Strip sensitive headers, enforce HTTPS + safe dialer on redirects.
 
 func handleCDNRedirect(w http.ResponseWriter, orig *http.Request, location string) {
-	req, err := http.NewRequest(orig.Method, location, nil)
+	u, err := url.Parse(location)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("解析重定向 URL 失败: %v", err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	if err := validateExternalHTTPSURL(u); err != nil {
+		log.Printf("拦截非法 CDN URL (%s): %v", sanitizeLog(location), err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+
+	req, err := http.NewRequestWithContext(orig.Context(), orig.Method, u.String(), nil)
+	if err != nil {
+		log.Printf("构造 CDN 请求失败: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	copyAllHeaders(req.Header, orig.Header)
-	req.Header.Del("Authorization")
+	stripSensitiveProxyHeaders(req.Header)
 
 	resp, err := downloadClient.Do(req)
 	if err != nil {
 		log.Printf("CDN 下载失败: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
+	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Set("Access-Control-Expose-Headers", "*")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Cache-Control", "max-age=1500")
@@ -546,7 +799,9 @@ func handleCDNRedirect(w http.ResponseWriter, orig *http.Request, location strin
 	w.Header().Del("Content-Security-Policy-Report-Only")
 	w.Header().Del("Clear-Site-Data")
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		log.Printf("CDN 响应写入失败: %v", err)
+	}
 }
 
 // --- fallback proxy ---
@@ -557,9 +812,10 @@ func proxyDirect(w http.ResponseWriter, r *http.Request, hubHost string) {
 		target += "?" + r.URL.RawQuery
 	}
 
-	req, err := http.NewRequest(r.Method, target, r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("构造直接代理请求失败: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
@@ -574,13 +830,20 @@ func proxyDirect(w http.ResponseWriter, r *http.Request, hubHost string) {
 
 	resp, err := registryClient.Do(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		log.Printf("直接代理上游失败: %v", err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	if loc := resp.Header.Get("Location"); loc != "" && isRedirectCode(resp.StatusCode) {
-		handleCDNRedirect(w, r, loc)
+		safeLoc, err := resolveAndValidateRedirect(loc, req.URL)
+		if err != nil {
+			log.Printf("拦截直接代理非法重定向 (%s): %v", sanitizeLog(loc), err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		handleCDNRedirect(w, r, safeLoc)
 		return
 	}
 
@@ -604,7 +867,7 @@ func getToken(repo string) (string, error) {
 		return t, nil
 	}
 
-	tokenURL := fmt.Sprintf("%s/token?service=registry.docker.io&scope=repository:%s:pull", authURL, repo)
+	tokenURL := fmt.Sprintf("%s/token?service=registry.docker.io&scope=repository:%s:pull", authURL, url.QueryEscape(repo))
 	req, err := http.NewRequest("GET", tokenURL, nil)
 	if err != nil {
 		return "", err
@@ -617,7 +880,7 @@ func getToken(repo string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", fmt.Errorf("读取 token 失败: %w", err)
 	}
@@ -630,7 +893,7 @@ func getToken(repo string) (string, error) {
 		return "", fmt.Errorf("解析 token 失败: %w", err)
 	}
 	if result.Token == "" {
-		return "", fmt.Errorf("token 为空, resp=%s", string(body))
+		return "", fmt.Errorf("token 为空 (status=%d)", resp.StatusCode)
 	}
 
 	ttl := time.Duration(result.ExpiresIn) * time.Second
@@ -639,17 +902,57 @@ func getToken(repo string) (string, error) {
 	} else {
 		ttl -= 30 * time.Second
 	}
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
 	setCachedToken(repo, result.Token, ttl)
-	log.Printf("token 已缓存 (repo=%s, ttl=%s)", repo, ttl)
+	log.Printf("token 已缓存 (repo=%s, ttl=%s)", sanitizeLog(repo), ttl)
 	return result.Token, nil
 }
 
 // --- helpers ---
 
+var hopByHopHeaders = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Proxy-Connection":    true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+}
+
+func stripSensitiveProxyHeaders(h http.Header) {
+	for _, k := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"Cookie",
+		"X-Forwarded-For",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+		"X-Forwarded-Port",
+		"X-Real-Ip",
+		"Forwarded",
+		"True-Client-Ip",
+		"Cf-Connecting-Ip",
+		"Connection",
+		"Keep-Alive",
+		"Proxy-Connection",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Upgrade",
+	} {
+		h.Del(k)
+	}
+}
+
 func copySelectHeaders(dst, src http.Header) {
 	for _, k := range []string{
 		"User-Agent", "Accept", "Accept-Language", "Accept-Encoding",
-		"Connection", "Cache-Control", "If-None-Match", "If-Modified-Since",
+		"Range", "Cache-Control", "If-None-Match", "If-Modified-Since",
 	} {
 		if v := src.Get(k); v != "" {
 			dst.Set(k, v)
@@ -668,16 +971,25 @@ func copyAllHeaders(dst, src http.Header) {
 	}
 }
 
-func flushResponse(w http.ResponseWriter, resp *http.Response) {
-	for k, vv := range resp.Header {
+func copyResponseHeaders(dst, src http.Header) {
+	for k, vv := range src {
+		if hopByHopHeaders[http.CanonicalHeaderKey(k)] {
+			continue
+		}
 		for _, v := range vv {
-			w.Header().Add(k, v)
+			dst.Add(k, v)
 		}
 	}
+}
+
+func flushResponse(w http.ResponseWriter, resp *http.Response) {
+	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Expose-Headers", "*")
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		log.Printf("响应写入失败: %v", err)
+	}
 }
 
 func isRedirectCode(code int) bool {
@@ -707,6 +1019,10 @@ func qstr(r *http.Request) string {
 		return "?" + r.URL.RawQuery
 	}
 	return ""
+}
+
+func sanitizeLog(s string) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
 }
 
 // --- pages ---
