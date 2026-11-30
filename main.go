@@ -1243,8 +1243,13 @@ func copySelectHeaders(dst, src http.Header) {
 		"User-Agent", "Accept", "Accept-Language", "Accept-Encoding",
 		"Range", "Cache-Control", "If-None-Match", "If-Modified-Since",
 	} {
-		if v := src.Get(k); v != "" {
-			dst.Set(k, v)
+		if vals := src.Values(k); len(vals) > 0 {
+			dst.Del(k)
+			for _, v := range vals {
+				if v != "" {
+					dst.Add(k, v)
+				}
+			}
 		}
 	}
 }

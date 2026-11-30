@@ -558,6 +558,29 @@ func TestHandleV2PathPrefixAndBearerAutoExchange(t *testing.T) {
 	}
 }
 
+func TestCopySelectHeadersPreservesMultiAccept(t *testing.T) {
+	src := http.Header{}
+	src.Add("Accept", "application/vnd.docker.distribution.manifest.v2+json")
+	src.Add("Accept", "application/vnd.docker.distribution.manifest.list.v2+json")
+	src.Add("Accept", "application/vnd.oci.image.manifest.v1+json")
+	src.Add("Accept", "application/vnd.oci.image.index.v1+json")
+	src.Set("User-Agent", "docker/27.0.0")
+
+	dst := http.Header{}
+	copySelectHeaders(dst, src)
+
+	got := dst.Values("Accept")
+	want := src.Values("Accept")
+	if len(got) != len(want) {
+		t.Fatalf("Accept values count = %d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Accept[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
