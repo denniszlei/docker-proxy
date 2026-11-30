@@ -816,9 +816,66 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 
 // --- /v2/<name>/... ---
 
+var allowedAuthHosts = map[string]bool{
+	"auth.docker.io":        true,
+	"auth.quay.io":          true,
+	"authn.nvidia.com":      true,
+	"accounts.google.com":   true,
+	"oauth2.googleapis.com": true,
+}
+
+func rewritePathPrefixUpstream(path string) (newPath, hubHost string, isDockerHub, matched bool) {
+	trimmed := strings.TrimPrefix(path, "/v2/")
+	if trimmed == path {
+		return path, "", false, false
+	}
+	prefix, rest, ok := strings.Cut(trimmed, "/")
+	if !ok || rest == "" || !strings.Contains(prefix, ".") {
+		return path, "", false, false
+	}
+	u, exists := allowedUpstreams[strings.ToLower(prefix)]
+	if !exists {
+		return path, "", false, false
+	}
+	return "/v2/" + rest, u, u == dockerHub, true
+}
+
+func buildV2UpstreamRequest(r *http.Request, hubHost, path, rawQuery, authHeader string) (*http.Request, error) {
+	target := fmt.Sprintf("https://%s%s", hubHost, path)
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	copySelectHeaders(req.Header, r.Header)
+	req.Header.Set("Host", hubHost)
+
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	if v := r.Header.Get("X-Amz-Content-Sha256"); v != "" {
+		req.Header.Set("X-Amz-Content-Sha256", v)
+	}
+	return req, nil
+}
+
 func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHub bool) {
 	path := r.URL.Path
 	rawQuery := r.URL.RawQuery
+
+	// 支持通过 IP/默认域名按路径前缀拉取多上游镜像，例如 /v2/ghcr.io/owner/app/manifests/latest
+	if isDockerHub && r.URL.Query().Get("ns") == "" && r.URL.Query().Get("hubhost") == "" {
+		if newPath, newHost, newIsHub, matched := rewritePathPrefixUpstream(path); matched {
+			path = newPath
+			hubHost = newHost
+			isDockerHub = newIsHub
+			log.Printf("路径前缀路由 (%s): %s -> %s", hubHost, sanitizeLog(r.URL.Path), sanitizeLog(path))
+		}
+	}
 
 	// Worker 逻辑: 如果 query 不含 %2F 但整体含 %3A, 在第一个 %3A 后插入 library%2F
 	if isDockerHub && !containsCI(rawQuery, "%2F") {
@@ -848,44 +905,30 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 		}
 	}
 
-	needsAuth := isDockerHub && (strings.Contains(path, "/manifests/") ||
+	needsAuth := strings.Contains(path, "/manifests/") ||
 		strings.Contains(path, "/blobs/") ||
-		strings.Contains(path, "/tags/"))
+		strings.Contains(path, "/tags/")
 
+	repo := extractRepo(path)
 	clientAuth := r.Header.Get("Authorization")
-	var token string
-	if needsAuth && clientAuth == "" {
-		if repo := extractRepo(path); repo != "" {
-			var err error
-			token, err = getToken(repo)
-			if err != nil {
+	authHeader := clientAuth
+	if authHeader == "" && needsAuth && repo != "" {
+		if isDockerHub {
+			if token, err := getToken(repo); err != nil {
 				log.Printf("获取 token 失败 (repo=%s): %v", sanitizeLog(repo), err)
+			} else if token != "" {
+				authHeader = "Bearer " + token
 			}
+		} else if token, ok := getCachedToken(hubHost + "|" + repo); ok {
+			authHeader = "Bearer " + token
 		}
 	}
 
-	target := fmt.Sprintf("https://%s%s", hubHost, path)
-	if rawQuery != "" {
-		target += "?" + rawQuery
-	}
-
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+	req, err := buildV2UpstreamRequest(r, hubHost, path, rawQuery, authHeader)
 	if err != nil {
 		log.Printf("构造上游请求失败: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
-	}
-
-	copySelectHeaders(req.Header, r.Header)
-	req.Header.Set("Host", hubHost)
-
-	if clientAuth != "" {
-		req.Header.Set("Authorization", clientAuth)
-	} else if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if v := r.Header.Get("X-Amz-Content-Sha256"); v != "" {
-		req.Header.Set("X-Amz-Content-Sha256", v)
 	}
 
 	resp, err := registryClient.Do(req)
@@ -893,6 +936,35 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 		log.Printf("上游请求失败: %v", err)
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
+	}
+
+	// 非 Docker Hub 上游（如 ghcr.io / quay.io）返回 401 时，自动完成匿名 Bearer 换取并重试一次
+	if resp.StatusCode == http.StatusUnauthorized && !isDockerHub && clientAuth == "" &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		if realm, service, scope, ok := parseBearerChallenge(resp.Header.Get("WWW-Authenticate")); ok && isAllowedAuthRealm(realm, hubHost) {
+			cacheKey := hubHost + "|" + repo
+			if repo == "" {
+				cacheKey = hubHost + "|scope:" + scope
+			}
+			if token, tokErr := fetchBearerToken(r.Context(), realm, service, scope, cacheKey); tokErr == nil && token != "" {
+				resp.Body.Close()
+				retryReq, reqErr := buildV2UpstreamRequest(r, hubHost, path, rawQuery, "Bearer "+token)
+				if reqErr != nil {
+					log.Printf("构造重试请求失败: %v", reqErr)
+					http.Error(w, "internal server error", http.StatusInternalServerError)
+					return
+				}
+				resp, err = registryClient.Do(retryReq)
+				if err != nil {
+					log.Printf("上游重试请求失败: %v", err)
+					http.Error(w, "bad gateway", http.StatusBadGateway)
+					return
+				}
+				req = retryReq
+			} else if tokErr != nil {
+				log.Printf("上游自动换取 token 失败 (host=%s): %v", sanitizeLog(hubHost), tokErr)
+			}
+		}
 	}
 	defer resp.Body.Close()
 
@@ -909,7 +981,7 @@ func handleV2(w http.ResponseWriter, r *http.Request, hubHost string, isDockerHu
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		log.Printf("上游 401 (path=%s)", sanitizeLog(path))
+		log.Printf("上游 401 (host=%s, path=%s)", sanitizeLog(hubHost), sanitizeLog(path))
 	}
 
 	flushResponse(w, resp)
@@ -1020,13 +1092,65 @@ func extractRepo(path string) string {
 	return ""
 }
 
+var bearerParamRegex = regexp.MustCompile(`([a-zA-Z0-9_]+)="([^"]*)"`)
+
+func parseBearerChallenge(header string) (realm, service, scope string, ok bool) {
+	trimmed := strings.TrimSpace(header)
+	if len(trimmed) < 7 || !strings.EqualFold(trimmed[:7], "Bearer ") {
+		return "", "", "", false
+	}
+	for _, m := range bearerParamRegex.FindAllStringSubmatch(trimmed[7:], -1) {
+		switch strings.ToLower(m[1]) {
+		case "realm":
+			realm = m[2]
+		case "service":
+			service = m[2]
+		case "scope":
+			scope = m[2]
+		}
+	}
+	if realm == "" {
+		return "", "", "", false
+	}
+	return realm, service, scope, true
+}
+
+func isAllowedAuthRealm(realm, hubHost string) bool {
+	u, err := url.Parse(realm)
+	if err != nil || validateExternalHTTPSURL(u) != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	hub := strings.ToLower(hubHost)
+	return h == hub || strings.HasSuffix(h, "."+hub) || allowedAuthHosts[h]
+}
+
 func getToken(repo string) (string, error) {
-	if t, ok := getCachedToken(repo); ok {
-		return t, nil
+	cacheKey := dockerHub + "|" + repo
+	return fetchBearerToken(context.Background(), authURL+"/token", "registry.docker.io", "repository:"+repo+":pull", cacheKey)
+}
+
+func fetchBearerToken(ctx context.Context, realm, service, scope, cacheKey string) (string, error) {
+	if cacheKey != "" {
+		if t, ok := getCachedToken(cacheKey); ok {
+			return t, nil
+		}
 	}
 
-	tokenURL := fmt.Sprintf("%s/token?service=registry.docker.io&scope=repository:%s:pull", authURL, url.QueryEscape(repo))
-	req, err := http.NewRequest("GET", tokenURL, nil)
+	u, err := url.Parse(realm)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	if service != "" {
+		q.Set("service", service)
+	}
+	if scope != "" {
+		q.Set("scope", scope)
+	}
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -1044,13 +1168,18 @@ func getToken(repo string) (string, error) {
 	}
 
 	var result struct {
-		Token     string `json:"token"`
-		ExpiresIn int    `json:"expires_in"`
+		Token       string `json:"token"`
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return "", fmt.Errorf("解析 token 失败: %w", err)
 	}
-	if result.Token == "" {
+	tok := result.Token
+	if tok == "" {
+		tok = result.AccessToken
+	}
+	if tok == "" {
 		return "", fmt.Errorf("token 为空 (status=%d)", resp.StatusCode)
 	}
 
@@ -1063,9 +1192,11 @@ func getToken(repo string) (string, error) {
 	if ttl <= 0 {
 		ttl = 30 * time.Second
 	}
-	setCachedToken(repo, result.Token, ttl)
-	log.Printf("token 已缓存 (repo=%s, ttl=%s)", sanitizeLog(repo), ttl)
-	return result.Token, nil
+	if cacheKey != "" {
+		setCachedToken(cacheKey, tok, ttl)
+		log.Printf("token 已缓存 (key=%s, ttl=%s)", sanitizeLog(cacheKey), ttl)
+	}
+	return tok, nil
 }
 
 // --- helpers ---

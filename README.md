@@ -150,13 +150,19 @@ docker pull ubuntu:22.04
 
 > 如果使用 HTTPS（配置了 TLS 证书），则不需要 `insecure-registries`。
 
-### 方式二：直接指定代理地址拉取
+### 方式二：直接指定代理地址拉取（Docker Hub 及 GHCR / Quay 等多仓库）
 
-无需修改 daemon.json，直接通过代理地址拉取：
+无需修改 `registry-mirrors`（使用 HTTP 时需将 `你的服务器IP:5000` 加入 `insecure-registries`），直接通过代理地址拉取：
 
 ```bash
+# Docker Hub
 docker pull 你的服务器IP:5000/library/nginx:latest
 docker pull 你的服务器IP:5000/bitnami/redis:latest
+
+# GHCR / Quay / K8s / GCR（路径第一段写上游域名，代理自动完成鉴权与路由）
+docker pull 你的服务器IP:5000/ghcr.io/owner/app:latest
+docker pull 你的服务器IP:5000/quay.io/prometheus/prometheus:latest
+docker pull 你的服务器IP:5000/registry.k8s.io/pause:3.9
 ```
 
 拉取后可用 `docker tag` 重命名：

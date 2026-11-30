@@ -445,6 +445,119 @@ func TestSafeTransportAllowsDialingLocalProxyOnly(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestRewritePathPrefixUpstream(t *testing.T) {
+	tests := []struct {
+		path      string
+		wantMatch bool
+		wantHost  string
+		wantHub   bool
+		wantPath  string
+	}{
+		{"/v2/ghcr.io/owner/app/manifests/latest", true, "ghcr.io", false, "/v2/owner/app/manifests/latest"},
+		{"/v2/quay.io/prometheus/prometheus/blobs/sha256:abc", true, "quay.io", false, "/v2/prometheus/prometheus/blobs/sha256:abc"},
+		{"/v2/registry.k8s.io/pause/manifests/3.9", true, "registry.k8s.io", false, "/v2/pause/manifests/3.9"},
+		{"/v2/docker.io/nginx/manifests/latest", true, dockerHub, true, "/v2/nginx/manifests/latest"},
+		{"/v2/evil.com/foo/manifests/latest", false, "", false, "/v2/evil.com/foo/manifests/latest"},
+		{"/v2/library/nginx/manifests/latest", false, "", false, "/v2/library/nginx/manifests/latest"},
+		{"/v2/ghcr/foo/manifests/latest", false, "", false, "/v2/ghcr/foo/manifests/latest"},
+	}
+
+	for _, tc := range tests {
+		gotPath, gotHost, gotHub, gotMatch := rewritePathPrefixUpstream(tc.path)
+		if gotMatch != tc.wantMatch || gotHost != tc.wantHost || gotHub != tc.wantHub || gotPath != tc.wantPath {
+			t.Errorf("rewritePathPrefixUpstream(%q) = (%q, %q, %v, %v), want (%q, %q, %v, %v)",
+				tc.path, gotPath, gotHost, gotHub, gotMatch, tc.wantPath, tc.wantHost, tc.wantHub, tc.wantMatch)
+		}
+	}
+}
+
+func TestParseBearerChallengeAndAllowedRealm(t *testing.T) {
+	realm, service, scope, ok := parseBearerChallenge(`Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:owner/app:pull"`)
+	if !ok || realm != "https://ghcr.io/token" || service != "ghcr.io" || scope != "repository:owner/app:pull" {
+		t.Fatalf("unexpected parse result: ok=%v realm=%q service=%q scope=%q", ok, realm, service, scope)
+	}
+	if !isAllowedAuthRealm(realm, "ghcr.io") {
+		t.Fatal("expected https://ghcr.io/token to be allowed for ghcr.io")
+	}
+	if isAllowedAuthRealm("http://ghcr.io/token", "ghcr.io") {
+		t.Fatal("expected non-HTTPS realm to be rejected")
+	}
+	if isAllowedAuthRealm("https://evil.com/token", "ghcr.io") {
+		t.Fatal("expected untrusted realm host to be rejected")
+	}
+	if isAllowedAuthRealm("https://127.0.0.1/token", "ghcr.io") {
+		t.Fatal("expected internal IP realm to be rejected")
+	}
+}
+
+func TestHandleV2PathPrefixAndBearerAutoExchange(t *testing.T) {
+	tokenCacheMu.Lock()
+	tokenCache = make(map[string]tokenEntry)
+	tokenCacheMu.Unlock()
+
+	var tokenHits, manifestHits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			tokenHits++
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"token":"ghcr-anon-tok","expires_in":300}`))
+		case "/v2/owner/app/manifests/latest":
+			manifestHits++
+			if r.Header.Get("Authorization") != "Bearer ghcr-anon-tok" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:owner/app:pull"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"schemaVersion":2}`))
+		default:
+			t.Fatalf("unexpected upstream path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	origClient := registryClient
+	defer func() { registryClient = origClient }()
+
+	srvHost := strings.TrimPrefix(srv.URL, "https://")
+	testClient := srv.Client()
+	baseRT := testClient.Transport
+	testClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "ghcr.io" {
+			t.Fatalf("expected upstream host ghcr.io, got %q", r.URL.Host)
+		}
+		cloned := r.Clone(r.Context())
+		cloned.URL.Host = srvHost
+		return baseRT.RoundTrip(cloned)
+	})
+	registryClient = testClient
+
+	// 1st pull via IP host + path prefix: /v2/ghcr.io/owner/app/manifests/latest
+	req1 := httptest.NewRequest(http.MethodGet, "/v2/ghcr.io/owner/app/manifests/latest", nil)
+	req1.Host = "192.168.1.4:5000"
+	rr1 := httptest.NewRecorder()
+	handleRequest(rr1, req1)
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200 (body=%q)", rr1.Code, rr1.Body.String())
+	}
+	if tokenHits != 1 || manifestHits != 2 {
+		t.Fatalf("expected tokenHits=1 manifestHits=2, got tokenHits=%d manifestHits=%d", tokenHits, manifestHits)
+	}
+
+	// 2nd pull should reuse cached token without hitting /token or getting 401
+	req2 := httptest.NewRequest(http.MethodGet, "/v2/ghcr.io/owner/app/manifests/latest", nil)
+	req2.Host = "192.168.1.4:5000"
+	rr2 := httptest.NewRecorder()
+	handleRequest(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("second request status = %d, want 200", rr2.Code)
+	}
+	if tokenHits != 1 || manifestHits != 3 {
+		t.Fatalf("expected cached token reuse (tokenHits=1 manifestHits=3), got tokenHits=%d manifestHits=%d", tokenHits, manifestHits)
+	}
+}
+
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
